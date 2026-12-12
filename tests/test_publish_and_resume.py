@@ -415,6 +415,21 @@ def test_resume_honors_again_sets_recover_cmd_rejects_drift_and_drops_frames(tmp
     with pytest.raises(JobError, match="written as"):
         runs.resume(writing(tmp_path, KindChanged), partial.snapshot, rig.runtime())
 
+    class ModeChanged(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date"))
+        history = jf.FileSink(Price, destination="files", path="history.parquet", write=jf.Replace())
+
+    for force in (False, True):
+        with pytest.raises(JobError, match="write mode"):
+            runs.resume(writing(tmp_path, ModeChanged), partial.snapshot, rig.runtime(), force=force)
+
+    class MatchingChanged(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id", "price_date"), write=jf.ReplaceWhere(date="price_date", matching=("security_id",)))
+        history = jf.FileSink(Price, destination="files", path="history.parquet", write=jf.Append())
+
+    with pytest.raises(JobError, match="replacement scope"):
+        runs.resume(writing(tmp_path, MatchingChanged), partial.snapshot, rig.runtime(), force=True)
+
     # Without --force, partial non-rerun-safe file:history is refused
     with pytest.raises(JobError, match="--force"):
         runs.resume(job, partial.snapshot, rig.runtime())
@@ -561,3 +576,21 @@ def test_contract_tests_oracle_binds_xlsx_idempotency_and_audit_no_io(tmp_path: 
 
     with pytest.raises(ContractError, match="I/O"):
         SneakyContract().check_fixture(tmp_path / "sneaky")
+
+
+@pytest.mark.parametrize("mode", [jf.Upsert(), jf.InsertNew()])
+def test_resume_uses_the_saved_write_key(tmp_path: Path, mode: jf.Upsert | jf.InsertNew) -> None:
+    class Original(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("security_id",), write=mode)
+
+    class Changed(jf.Outputs):
+        daily_prices = jf.Table(Price, destination="warehouse", table="daily_prices", key=("price_date",), write=mode)
+
+    rig = harness(tmp_path)
+    job = writing(tmp_path, Original)
+    ran = rig.run(job, publish=True)
+    assert ran.snapshot is not None
+    ran.snapshot.save_record(ran.record.model_copy(update={"status": "publishing", "publishes": {}}))
+    with pytest.raises(JobError, match="saved key"):
+        runs.resume(writing(tmp_path, Changed), ran.snapshot, rig.runtime(), force=True)
+    assert runs.resume(job, ran.snapshot, rig.runtime()).status == "published"

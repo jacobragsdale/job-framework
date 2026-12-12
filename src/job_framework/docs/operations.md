@@ -33,6 +33,8 @@ all refused in `prod`. A run without `--as-of` or `--interval` has no interval: 
 
 `latest` and `prev` name the newest original run and the one before it: a replay and a what-if are never either, so
 `job replay latest` compares against what production ran. Name a fixture run by its id, from `job runs`.
+Replay requires saved inputs for every current dataset. Supply a new dataset with `--data DIR`.
+Use `job run` for fresh source reads.
 
 ## Exit codes
 
@@ -51,6 +53,11 @@ Every run writes its phase as it goes (`started`, `loaded`, `publishing`, `done`
 Its `recover_cmd` is `job resume RUN` while that can finish the run's publish, from the moment publishing begins, so a
 process killed mid-publish leaves it too; otherwise it is empty. SIGTERM stops a run with exit 1, as its status says.
 `job replay` and `job regress` write no termination status.
+
+**Resuming with changed code.** Resume checks each destination, target and write mode. It compares
+`ReplaceWhere` interval and matching columns with the saved delete, and checks the key on saved
+`Upsert` and `InsertNew` operations. If these changed, or a keyed operation lacks key metadata,
+resume with the original version. Neither `--force` nor `--again` bypasses these checks.
 
 **A stale `publish.lock`.** One process publishes a run at a time: `job run --publish` and `job resume` hold
 `publish.lock` in the run's folder. A process killed without unwinding leaves it, and `job resume` then refuses,

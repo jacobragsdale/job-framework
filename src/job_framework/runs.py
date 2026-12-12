@@ -26,7 +26,6 @@ import logging
 import math
 import os
 import string
-import time
 import traceback
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -41,12 +40,12 @@ from fi_core import environments
 from fi_core.data import Dataset, Http, Provider, ScopeBind, Writer, frame, sql_binds
 from fi_core.data.graph import Compute
 from fi_core.data.layers import FolderLayer, Layer, Patches, SnapshotLayer, answering
-from fi_core.data.loader import Loader, Policy, load_all
+from fi_core.data.loader import Loader, load_all
+from fi_core.data.row import schema_key
 from fi_core.data.shadow import ShadowReport
-from fi_core.data.source import Transient
 from fi_core.diff import DIFF_COLUMNS, FrameDiff, diff_frames
 from fi_core.environments import FILE
-from fi_core.errors import ExitCode, RunError, Unavailable
+from fi_core.errors import ExitCode, RunError
 from fi_core.files import FileSource
 from fi_core.logs import bind, failure, timed, utc_now
 from fi_core.manifest import repo_root
@@ -60,7 +59,7 @@ from job_framework.changes import Planned, Removal, Writes
 from job_framework.contract import Job, JobError
 from job_framework.inputs import Inputs
 from job_framework.interval import AS_OF_DATE, SCOPE_BINDS, Interval
-from job_framework.outputs import FileSink, HttpSink, Output, OutputKind, TableOutput
+from job_framework.outputs import FileSink, HttpSink, Output, OutputKind, ReplaceWhere, TableOutput
 from job_framework.params import Params
 from job_framework.runtime import ledger_name, resolve_environ
 from job_framework.snapshots import PublishRecord, RunRecord, Snapshot, SnapshotMode, Status
@@ -248,6 +247,10 @@ def _run(job: Job, request: Request, runtime: Runtime, base: RunRecord, tracker:
     layers: list[Layer] = [FolderLayer(Root.at(folder)) for folder in request.layers]
     if request.from_run is not None:
         layers.append(SnapshotLayer(request.from_run.root))
+        if request.replay_of is not None:
+            supplied = answering(layers, datasets)
+            if missing := sorted(dataset.name for dataset in datasets.values() if dataset.name not in supplied):
+                raise stop(ExitCode.ERROR, error=f"replay lacks saved inputs {missing}. Supply them explicitly or start a new run.")
     patches = Patches([Root.at(folder) for folder in request.patches]) if request.patches else None
     scope = request.interval.binds() if request.interval is not None else {}
     try:
@@ -338,28 +341,6 @@ def _published(record: RunRecord, publishes: Mapping[str, PublishRecord], output
     return record.model_copy(update={"status": status, "publishes": dict(publishes), "exit_code": code, "failure_kind": _kind(code), "error": error, "finished_at": at})
 
 
-def _enter_read_only(stack: ExitStack, loader: Loader, source: str) -> Loader:
-    """Open `loader.read_only(source)` with retry on `Transient`, matching `loader.policies[source]`."""
-    policy = loader.policies.get(source, Policy())
-    deadline = time.monotonic() + loader.deadline_s if loader.deadline_s is not None and loader.end is None else loader.end
-    attempt = 0
-    while True:
-        try:
-            return stack.enter_context(loader.read_only(source))
-        except Transient as error:
-            if attempt >= policy.retries:
-                msg = f"{source} failed {attempt + 1} times opening a read-only transaction, its retries spent: {error}"
-                raise Unavailable(msg) from error
-            pause = max(loader.wait(attempt), error.retry_after_s or 0.0)
-            if deadline is not None and time.monotonic() + pause > deadline:
-                msg = f"the load would pass its deadline before retrying {source}'s read-only transaction"
-                raise Unavailable(msg) from error
-            if pause:
-                loader.sleep(pause)
-            attempt += 1
-            log.warning("%s failed transiently opening a read-only transaction; retrying", source, extra={"source": source, "attempt": attempt, "wait_s": pause, "error": str(error)})
-
-
 @contextmanager
 def _one_moment(loader: Loader, datasets: Mapping[str, Dataset], layers: Sequence[Layer]) -> Generator[Loader]:
     """A loader whose every source the run reads is in one read-only transaction, so each database's queries see one
@@ -369,7 +350,7 @@ def _one_moment(loader: Loader, datasets: Mapping[str, Dataset], layers: Sequenc
     with ExitStack() as stack:
         for source in sources:
             if source != environments.FILE:
-                loader = _enter_read_only(stack, loader, source)
+                loader = stack.enter_context(loader.read_only(source))
         yield loader
 
 
@@ -892,6 +873,23 @@ def resumable(record: RunRecord) -> bool:
     return began and not record.reasons and record.frames_saved
 
 
+def _check_saved_writes(name: str, output: Output, writes: Writes) -> None:
+    """Check the actual saved operation schemas before a resume opens any destination."""
+    if not isinstance(output, TableOutput):
+        return
+    for table in (writes.upsert, writes.insert_new):
+        if table is not None and schema_key(table.schema) != output.key:
+            msg = f"{name} changed or lacks its saved key: resume with the code the run ran"
+            raise JobError(msg)
+    if isinstance(output.write, ReplaceWhere):
+        removal = writes.delete
+        column = removal.within.column if removal and removal.within else None
+        matching = tuple(removal.matching.column_names) if removal and removal.matching is not None else ()
+        if removal is None or (column, matching) != (output.write.interval, output.write.matching):
+            msg = f"{name} changed its replacement scope: resume with the code the run ran"
+            raise JobError(msg)
+
+
 def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, again: bool, tracker: Tracker) -> RunRecord:  # noqa: PLR0913 -- resume options and tracker
     record = source.record()  # read under the lock: another process may have published since
     if record.status == "published":
@@ -912,16 +910,22 @@ def _resume(job: Job, source: Snapshot, runtime: Runtime, *, force: bool, again:
         if (now.kind, now.destination, now.target) != (output.kind, output.destination, output.target):
             msg = f"{name} is written as {(now.kind, now.destination, now.target)} now, and the run wrote {(output.kind, output.destination, output.target)}: resume with the code the run ran"
             raise JobError(msg)
+        if now.write_label != output.write:
+            msg = f"{name} changed write mode from {output.write!r} to {now.write_label!r}: resume with the code the run ran"
+            raise JobError(msg)
     unsafe = [key for key, entry in record.publishes.items() if entry.status == "partial" and ":" in key and not record.outputs[key.partition(":")[2]].rerun_safe]
     if unsafe and not force:
         msg = f"{', '.join(unsafe)} began and did not finish, and sending it again is not safe: what it wrote is unknown. Check it, then resume with --force to send every record again"
         raise JobError(msg)
+    writes = source.writes()
+    for name, output_now in outputs.items():
+        _check_saved_writes(name, output_now, writes[name])
     if record.status == "partial":
         tracker.side_effects = "partial"
     tracker.recover_cmd = f"job resume {record.run_id}"
     tracker.publishing()
     existing = {key: entry for key, entry in record.publishes.items() if entry.status in {"committed", "skipped"}}
-    final = _publish(job, record, source, runtime, again=again or record.again, existing=existing)
+    final = _publish(job, record, source, runtime, again=again or record.again, existing=existing, writes=writes)
     if not keeps_frames(record.snapshot_mode, final):
         source.drop_frames()
         final = final.model_copy(update={"frames_saved": False})

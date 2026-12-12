@@ -19,14 +19,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from fi_core.data import Destination, Row, Table, Within, check_table, check_values, columns
+from fi_core.data import Destination, Row, Table, check_table, check_values
 from fi_core.environments import NoopDestination
 from fi_core.errors import ExitCode, InvalidData, RunError
 from fi_core.files import ParquetDestination
 from fi_core.logs import failure, timed
 
 from job_framework import ledger
-from job_framework.changes import Writes, date_bounds
+from job_framework.changes import Writes, delete_range
 from job_framework.interval import Interval
 from job_framework.outputs import Output, TableOutput
 from job_framework.snapshots import PublishRecord
@@ -187,12 +187,7 @@ def check_destination(output: TableOutput, table: Table, writes: Writes | None, 
 def apply(table: Table, row: type[Row], writes: Writes) -> ledger.Counts:
     deleted = upserted = inserted_new = inserted = 0
     if (removal := writes.delete) is not None:
-        within = None
-        if removal.within is not None:
-            kind = next(column.kind for column in columns(row) if column.name == removal.within.column)
-            start, end = date_bounds(removal.within) if kind == "date" else (removal.within.start, removal.within.end)
-            within = Within(removal.within.column, start, end)
-        deleted = table.delete(within=within, matching=removal.matching)
+        deleted = table.delete(within=delete_range(row, removal), matching=removal.matching)
     if writes.upsert is not None and writes.upsert.num_rows:
         upserted = table.upsert(writes.upsert)
     if writes.insert_new is not None and writes.insert_new.num_rows:

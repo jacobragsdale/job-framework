@@ -119,3 +119,14 @@ def test_manifest_used_sources_sink_assets_alerting_snapshot_root_and_unique_nam
     # Duplicate job names in build() are refused
     with pytest.raises(JobError, match="repeats job names"):
         manifest.build([job, job], repo="contoso-jobs")
+
+
+def test_unscoped_http_keys_do_not_protect_fresh_runs(tmp_path: Path) -> None:
+    class Inputs(jf.Inputs):
+        prices = jf.File(Price, path="prices.csv", empty="allow")
+
+    class Outputs(jf.Outputs):
+        feed = jf.HttpSink(Price, destination="api", path="/prices", idempotent=True)
+
+    job = price_job(tmp_path, Inputs=Inputs, Outputs=Outputs, transform=lambda inputs: Outputs(feed=inputs.prices))
+    assert not manifest.retry_safe(job)

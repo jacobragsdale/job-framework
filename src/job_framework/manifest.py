@@ -10,6 +10,7 @@ from fi_core.manifest import JobManifest, Manifest, repo_name, repo_root, schedu
 from fi_core.meta import RUN_KIND_LABEL, SCHEDULE_LABEL, Asset, Partitioning, Schedule, produced_assets
 
 from job_framework.contract import Job, JobError
+from job_framework.outputs import HttpSink
 from job_framework.runs import scope_problems
 from job_framework.version import FRAMEWORK, VERSION
 
@@ -45,7 +46,8 @@ def retry_safe(job: Job) -> bool:
     """`Meta.retry_safe` where it is set, else whether every output is safe to write again."""
     if job.meta.retry_safe is not None:
         return job.meta.retry_safe
-    return all(output.rerun_safe for output in job.outputs.declared().values())
+    # An unscoped HTTP request gets a new idempotency key with each fresh run.
+    return all(output.rerun_safe and (not isinstance(output, HttpSink) or partitioning(job) != "none") for output in job.outputs.declared().values())
 
 
 def partitioning(job: Job) -> Partitioning:

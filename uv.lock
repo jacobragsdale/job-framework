@@ -407,7 +407,7 @@ wheels = [
 
 [[package]]
 name = "fi-core"
-version = "0.3.0"
+version = "0.3.1"
 source = { editable = "../fi-core" }
 dependencies = [
     { name = "httpx" },
@@ -606,7 +606,7 @@ wheels = [
 
 [[package]]
 name = "job-framework"
-version = "0.4.0"
+version = "0.4.1"
 source = { editable = "." }
 dependencies = [
     { name = "fi-core", extra = ["all"] },

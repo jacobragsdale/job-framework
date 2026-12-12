@@ -16,6 +16,7 @@ import pandas as pd
 import pyarrow as pa
 from fi_core.data import Column, Row, columns, conform, frame
 from fi_core.data.row import convert_column
+from fi_core.data.table import Within, uncovered_rows
 from fi_core.errors import InvalidData, SchemaError
 
 from job_framework.interval import Interval
@@ -228,38 +229,20 @@ def check(output: Output, writes: Writes) -> list[str]:  # noqa: C901, PLR0912 -
             elif nulls := sum(delete.matching.column(column).null_count for column in delete.matching.column_names):
                 reasons.append(f"the delete matches on {nulls} nulls, which match nothing")
         if valid_within and writes.insert is not None and writes.insert.num_rows > 0 and (delete.within is not None or delete.matching is not None):
-            needed: list[str] = []
-            if delete.within is not None and delete.within.column in writes.insert.column_names:
-                needed.append(delete.within.column)
-            if delete.matching is not None:
-                needed.extend(col for col in delete.matching.column_names if col not in needed and col in writes.insert.column_names)
-            projected = frame(writes.insert.select(needed)) if needed else pd.DataFrame(index=pd.RangeIndex(writes.insert.num_rows))
-            if len(uncovered := uncovered_rows(output.row, projected, delete)):
-                reasons.append(f"{len(uncovered)} inserted rows are outside what the delete removes, so a rerun would insert them twice, such as {_example(uncovered)}")
+            uncovered = uncovered_rows(writes.insert, within=delete_range(output.row, delete), matching=delete.matching)
+            if len(uncovered):
+                reasons.append(f"{len(uncovered)} inserted rows are outside what the delete removes, so a rerun would insert them twice, such as {_example(frame(uncovered.slice(0, 1)))}")
     return reasons
 
 
-_MATCHED = "#matched"  # never a row's column, whose names are lower-case letters, digits and underscores
-
-
-def uncovered_rows(row: type[Row], insert: pd.DataFrame, delete: Removal) -> pd.DataFrame:
-    """The rows of `insert` that `delete` would not remove, were they in the table."""
-    if not len(insert):
-        return insert
-    covered = pd.Series(data=True, index=insert.index)
-    if (within := delete.within) is not None and within.column in insert.columns:
-        kind = next(column.kind for column in columns(row) if column.name == within.column)
-        values = insert[within.column]
-        if kind == "date":
-            covered &= (values >= pd.Timestamp(within.start.replace(tzinfo=None))) & (values < pd.Timestamp(within.end.replace(tzinfo=None)))
-        else:
-            covered &= (values >= pd.Timestamp(within.start)) & (values < pd.Timestamp(within.end))
-    if delete.matching is not None and delete.matching.num_columns:
-        names = delete.matching.column_names
-        matched = frame(delete.matching).assign(**{_MATCHED: True})
-        merged = insert[names].merge(matched, on=names, how="left", validate="many_to_one")
-        covered &= merged[_MATCHED].fillna(value=False).astype(bool).to_numpy()
-    return pd.DataFrame(insert.loc[~covered.fillna(value=False).astype(bool)]).reset_index(drop=True)
+def delete_range(row: type[Row], removal: Removal) -> Within | None:
+    """Use identical date rounding for replacement checks and the actual delete."""
+    within = removal.within
+    if within is None:
+        return None
+    kind = next(column.kind for column in columns(row) if column.name == within.column)
+    start, end = date_bounds(within) if kind == "date" else (within.start, within.end)
+    return Within(within.column, start, end)
 
 
 def date_bounds(within: Range) -> tuple[date, date]:
