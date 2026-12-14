@@ -3,111 +3,54 @@ other in a pure pandas function; the framework loads, checks, snapshots and publ
 
     import job_framework as jf
 
-Everything a job's code names is here. `jf.run` and `jf.replay` load the run loop on first use, so job code, which
-imports this package for its declarations, imports nothing that reads or writes."""
+Everything a job's code names is here. `jf.run`, `jf.replay`, `jf.load` and `jf.open_run` load the run loop on first
+use, so job code, which imports this package for its declarations, imports nothing that reads or writes."""
 
 import importlib
 from typing import TYPE_CHECKING
 
-from fi_core.data import (
-    AS_OF,
-    Agg,
-    Aggregate,
-    Cursor,
-    Dataset,
-    FetchContext,
-    Format,
-    FormatKind,
-    Id,
-    MaxLength,
-    NextLink,
-    Precision,
-    Provider,
-    Row,
-    RunId,
-    ScopeBind,
-    ShadowReport,
-    ShadowRoute,
-    Step,
-    UtcDatetime,
-    Zone,
-    compute,
-    decimal,
-    describe,
-    empty,
-    scope,
-)
-from fi_core.errors import ContractError, InvalidData, NotReady, PartialPublishError, RunError, SchemaError, Unavailable
-from fi_core.meta import ORCHESTRATOR_RUN_ID_LABEL, REQUEST_ID_LABEL, RUN_KIND_LABEL, SCHEDULE_LABEL, STANDARD_LABELS, TRIGGERED_BY_LABEL, Meta, Owner, Runbook, RunKind, Schedule, Sla
+from fi_core.data import AS_OF, Agg, Dataset, Format, Id, MaxLength, Precision, Provider, Row, RunId, UtcDatetime, Zone, compute, decimal, describe, empty, scope
+from fi_core.errors import ContractError, InvalidData, NotReady, RunError, SchemaError, Unavailable
+from fi_core.meta import Meta, Owner
 
-from job_framework.inputs import Fetch, File, Http, Inputs, Query
-from job_framework.interval import Interval
-from job_framework.outputs import Append, Changes, Delete, FileSink, HttpSink, InsertNew, Manual, Outputs, Range, Replace, ReplaceWhere, Table, Upsert
+from job_framework.inputs import File, Inputs, Query
+from job_framework.outputs import Append, FileSink, Outputs, Replace, ReplaceWhere, Table, Upsert
 from job_framework.params import Params
 from job_framework.version import VERSION
 
 if TYPE_CHECKING:
-    from job_framework.api import replay, run
+    from job_framework.api import load, open_run, replay, run
 
 __version__ = VERSION
 
 __all__ = [
     "AS_OF",
-    "ORCHESTRATOR_RUN_ID_LABEL",
-    "REQUEST_ID_LABEL",
-    "RUN_KIND_LABEL",
-    "SCHEDULE_LABEL",
-    "STANDARD_LABELS",
-    "TRIGGERED_BY_LABEL",
     "VERSION",
     "Agg",
-    "Aggregate",
     "Append",
-    "Changes",
     "ContractError",
-    "Cursor",
     "Dataset",
-    "Delete",
-    "Fetch",
-    "FetchContext",
     "File",
     "FileSink",
     "Format",
-    "FormatKind",
-    "Http",
-    "HttpSink",
     "Id",
     "Inputs",
-    "InsertNew",
-    "Interval",
     "InvalidData",
-    "Manual",
     "MaxLength",
     "Meta",
-    "NextLink",
     "NotReady",
     "Outputs",
     "Owner",
     "Params",
-    "PartialPublishError",
     "Precision",
     "Provider",
     "Query",
-    "Range",
     "Replace",
     "ReplaceWhere",
     "Row",
     "RunError",
     "RunId",
-    "RunKind",
-    "Runbook",
-    "Schedule",
     "SchemaError",
-    "ScopeBind",
-    "ShadowReport",
-    "ShadowRoute",
-    "Sla",
-    "Step",
     "Table",
     "Unavailable",
     "Upsert",
@@ -118,6 +61,8 @@ __all__ = [
     "decimal",
     "describe",
     "empty",
+    "load",
+    "open_run",
     "replay",
     "run",
     "scope",
@@ -125,7 +70,7 @@ __all__ = [
 
 
 def __getattr__(name: str) -> object:
-    if name in {"run", "replay"}:
+    if name in {"run", "replay", "load", "open_run"}:
         # Loaded on first use by name so neither import-linter nor contract tests see a static edge to api.
         return getattr(importlib.import_module("job_framework.api"), name)
     msg = f"module 'job_framework' has no attribute {name!r}"

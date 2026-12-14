@@ -11,9 +11,6 @@ Its checks need nothing but the job's folder: no database, no network, no creden
 which a test of the same name without the prefix runs, so a job turns one off by overriding its test."""
 
 import functools
-import json
-import os
-import string
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
@@ -24,38 +21,32 @@ from typing import ClassVar
 
 import pandas as pd
 import pyarrow as pa
-from fi_core.data import Http, Row, columns, conform, empty, sql_binds
+from fi_core.data import Row, columns, conform, empty
 from fi_core.data import frame as as_frame
-from fi_core.environments import NoopDestination
-from fi_core.errors import ContractError, ExitCode
+from fi_core.data.layers import FolderLayer, first_date
+from fi_core.errors import ContractError
 from fi_core.files import ParquetDestination
 from fi_core.storage import Root
 from fi_core.testing import audit_no_io, check_imports
 
-from job_framework import contract, manifest, runs
+from job_framework import contract, runs
 from job_framework.contract import Job
-from job_framework.inputs import Inputs
-from job_framework.interval import SCOPE_BINDS, Interval
-from job_framework.ledger import LEDGER
-from job_framework.outputs import FileSink, HttpSink, TableOutput
+from job_framework.inputs import AS_OF_DATE, Inputs, bound_params_of
+from job_framework.outputs import FileSink
 from job_framework.publish import Opener
 
 __all__ = ["FORBIDDEN", "ContractTests", "frame", "inputs"]
 
 FORBIDDEN = (
-    *(f"job_framework.{name}" for name in ("alerts", "api", "cli", "docs", "doctor", "manifest", "new", "publish", "runs", "runtime", "sinks", "snapshots", "testing")),
-    *(f"fi_core.{name}" for name in ("auth", "cli", "data.loader", "data.layers", "drivers", "environments", "files", "http", "io", "logs", "manifest", "status", "storage", "testing")),
+    *(f"job_framework.{name}" for name in ("api", "cli", "publish", "runs", "runtime", "snapshots", "testing")),
+    *(f"fi_core.{name}" for name in ("data.loader", "data.layers", "drivers", "environments", "files", "logs", "storage", "testing")),
     "azure",
     "dotenv",
-    "httpx",
-    "msal",
     "mssql_python",
     "oracledb",
     "openpyxl",
-    "truststore",
 )
 """What a job's module may not reach through its imports: everything that reads, writes or opens a connection."""
-_SINK_BINDS = frozenset({*SCOPE_BINDS, "run_id", "job"})
 
 
 def frame(row: type[Row], *rows: Mapping[str, object], defaults: Mapping[str, object] | None = None) -> pd.DataFrame:
@@ -72,45 +63,19 @@ def frame(row: type[Row], *rows: Mapping[str, object], defaults: Mapping[str, ob
     return as_frame(conform(data, row, name=f"a {row.__qualname__} frame", naive="in_zone")[0])
 
 
-def inputs[I: Inputs](cls: type[I], *, as_of: date | str | None = None, interval: Interval | str | None = None, **frames: pd.DataFrame) -> I:
+def inputs[I: Inputs](cls: type[I], *, as_of: date | str | None = None, **frames: pd.DataFrame) -> I:
     """A job's `Inputs` from frames by dataset name; a dataset not given has no rows."""
     declared = cls.declared()
     if unknown := sorted(set(frames) - set(declared)):
         msg = f"{cls.__qualname__} reads no datasets named {unknown}; it reads {sorted(declared)}"
         raise TypeError(msg)
-    if as_of is not None and interval is not None:
-        msg = "give as_of or interval, not both"
-        raise TypeError(msg)
-    chosen = Interval.parse(str(as_of)) if as_of is not None else Interval.parse(interval) if isinstance(interval, str) else interval
-    return cls({name: frames[name] if name in frames else empty(dataset.row) for name, dataset in declared.items()}, interval=chosen)
+    day = date.fromisoformat(as_of) if isinstance(as_of, str) else as_of
+    return cls({name: frames[name] if name in frames else empty(dataset.row) for name, dataset in declared.items()}, as_of_date=day)
 
 
-def _template_placeholders(value: object) -> tuple[set[str], list[str]]:
-    names: set[str] = set()
-    errors: list[str] = []
-
-    def walk(node: object) -> None:
-        if isinstance(node, str):
-            try:
-                for _, field_name, _, _ in string.Formatter().parse(node):
-                    if field_name is not None and field_name:
-                        names.add(field_name.split(".", 1)[0].split("[", 1)[0])
-            except ValueError as error:
-                errors.append(f"invalid template {node!r}: {error}")
-        elif isinstance(node, Mapping):
-            for item in node.values():
-                walk(item)
-        elif isinstance(node, list | tuple):
-            for item in node:
-                walk(item)
-
-    walk(value)
-    return names, errors
-
-
-def _audited(fn: Callable[..., object]) -> Callable[..., object]:
+def _audited[**P, T](fn: Callable[P, T]) -> Callable[P, T]:
     @functools.wraps(fn)
-    def wrapped(*args: object, **kwargs: object) -> object:
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
         with audit_no_io():
             return fn(*args, **kwargs)
 
@@ -135,58 +100,23 @@ class ContractTests:
         """Its default params validate, strictly, where it takes any."""
         self.contract().default_params()
 
-    def check_sql(self) -> None:  # noqa: PLR0912 -- inspects SQL, File, Http, and sink templates
-        """Each SQL file exists and binds only the run's scope and its dataset's needs (SQL Server and Oracle), and
-        each File/Http/sink template names only allowed binds."""
+    def check_sql(self) -> None:
+        """Each SQL file exists and binds only `as_of_date`, its dataset's needs and the params it binds, in SQL
+        Server's and Oracle's styles; each file path names only those, and each `FileSink` path only the run's scope."""
         job = self.contract()
         problems: list[str] = []
         for name, dataset in job.inputs.declared().items():
-            allowed = set(SCOPE_BINDS) | set(dataset.needs)
+            allowed = {AS_OF_DATE, *dataset.needs, *bound_params_of(dataset)}
             for provider in dataset.all_providers().values():
-                query = provider.query
-                if isinstance(query, Path):
-                    if not query.exists():
-                        problems.append(f"{name}: {query} is missing")
-                        continue
-                    found = sql_binds(query.read_text(encoding="utf-8"))
-                elif isinstance(query, Http):
-                    found, errs = _template_placeholders((query.path, query.params, query.body))
-                    problems.extend(f"{name}: {err}" for err in errs)
-                elif isinstance(query, str):
-                    cleaned = query.strip()
-                    if cleaned.lower().endswith(".sql"):
-                        path = Path(cleaned)
-                        resolved = path if path.is_absolute() else job.directory / path
-                        if not resolved.exists():
-                            problems.append(f"{name}: {resolved} is missing")
-                            continue
-                        found = sql_binds(resolved.read_text(encoding="utf-8"))
-                    else:
-                        found = sql_binds(query)
-                        if "{" in query:
-                            tpl, errs = _template_placeholders(query)
-                            found |= tpl
-                            problems.extend(f"{name}: {err}" for err in errs)
-                else:
-                    continue
-                if unknown := sorted(found - allowed):
-                    problems.append(f"{name}: binds {unknown}, which neither the run's scope nor its needs give")
+                if isinstance(provider.query, Path) and not provider.query.exists():
+                    problems.append(f"{name}: {provider.query} is missing")
+                elif unknown := sorted(runs.query_binds(provider.query) - allowed):
+                    problems.append(f"{name}: binds {unknown}, which neither the run's scope, its needs nor its bind_params give")
         for name, output in job.outputs.declared().items():
-            if isinstance(output, FileSink | HttpSink):
-                found, errs = _template_placeholders(output.target)
-                problems.extend(f"{name}: {err}" for err in errs)
-                if unknown := sorted(found - _SINK_BINDS):
-                    problems.append(f"{name}: template names {unknown}, which a sink's scope does not give")
+            if isinstance(output, FileSink) and (unknown := sorted(runs.template_fields(output.path) - {AS_OF_DATE, "run_id", "job"})):
+                problems.append(f"{name}: its path names {unknown}, which a run's scope does not give")
         if problems:
             raise ContractError("\n".join(problems))
-
-    def check_manifest(self) -> None:
-        """Its manifest entry is valid for every schedule its Meta names."""
-        job = self.contract()
-        entries = manifest.build([job]).jobs
-        if not entries:
-            msg = f"{job.name} has no manifest entry"
-            raise ContractError(msg)
 
     def check_fixture(self, tmp_path: Path) -> None:
         """The transform runs on the fixture, which answers every input, and every check passes."""
@@ -198,26 +128,20 @@ class ContractTests:
 
     def check_idempotency(self, tmp_path: Path) -> None:
         """Publishing the fixture's run twice, to Parquet tables and files in `tmp_path`, leaves them as publishing it
-        once: a rerun repeats nothing."""
+        once: a rerun repeats nothing. A job with an `Append()` output is checked only to publish twice."""
         job = self.contract()
         opener = _local_destinations(job, tmp_path / "destinations")
-        once = self._run(job, tmp_path / "snapshots", publish=True, open_destination=opener)
-        if once.record.status != "published":
-            msg = f"{job.name}: the first publish was {once.record.status}: {once.record.error or once.record.reasons}"
-            raise ContractError(msg)
-        first = _state(tmp_path / "destinations")
-        twice = self._run(job, tmp_path / "snapshots", publish=True, open_destination=opener)
-        all_rerun_safe = all(entry.rerun_safe for entry in once.record.outputs.values())
-        if all_rerun_safe:
-            if twice.record.status != "published":
-                msg = f"{job.name}: the second publish was {twice.record.status} (exit {twice.exit_code}): {twice.record.error or twice.record.reasons}"
+        states = []
+        for attempt in ("first", "second"):
+            result = self._run(job, tmp_path / "snapshots", publish=True, open_destination=opener)
+            if result.record.status != "published":
+                msg = f"{job.name}: the {attempt} publish was {result.record.status}: {result.record.error or result.record.reasons}"
                 raise ContractError(msg)
-        elif twice.exit_code != ExitCode.INVALID_DATA:
-            msg = f"{job.name}: the second publish of a non-rerun-safe output exited {twice.exit_code} ({twice.record.status}), expected {int(ExitCode.INVALID_DATA)}"
-            raise ContractError(msg)
-        if (second := _state(tmp_path / "destinations")) != first:
-            changed = sorted(name for name in first.keys() | second.keys() if first.get(name) != second.get(name))
-            msg = f"{job.name}: publishing twice changed {changed}: an output that appends needs a ReplaceWhere, or the ledger's guard"
+            states.append(_state(tmp_path / "destinations"))
+        if not all(output.rerun_safe for output in job.outputs.declared().values()):
+            return  # an Append() inserts its rows again, as it says
+        if changed := sorted(name for name in states[0].keys() | states[1].keys() if states[0].get(name) != states[1].get(name)):
+            msg = f"{job.name}: publishing twice changed {changed}: write it with ReplaceWhere, Upsert or Replace"
             raise ContractError(msg)
 
     def check_imports(self) -> None:
@@ -233,9 +157,6 @@ class ContractTests:
     def test_sql(self) -> None:
         self.check_sql()
 
-    def test_manifest(self) -> None:
-        self.check_manifest()
-
     def test_fixture(self, tmp_path: Path) -> None:
         self.check_fixture(tmp_path)
 
@@ -247,57 +168,30 @@ class ContractTests:
 
     def _run(self, job: Job, snapshots: Path, *, publish: bool = False, open_destination: Opener | None = None) -> runs.Result:
         folder = job.directory / self.fixture
-        from fi_core.data.layers import FolderLayer, first_date  # noqa: PLC0415 -- a load-phase module, kept out of a job's reach
-
-        found = first_date([FolderLayer(Root.at(folder))])
         guarded = replace(job, transform=_audited(job.transform), check=_audited(job.check) if job.check is not None else None)
-        request = runs.Request(interval=Interval.day(found) if found is not None else None, layers=(folder,), publish=publish, status_path=Path(os.devnull))
-        runtime = runs.Runtime(None, Root.at(snapshots), open_loader=runs.layers_only, open_destination=open_destination)
-        return runs.run(guarded, request, runtime)
+        request = runs.Request(as_of_date=first_date([FolderLayer(Root.at(folder))]), layers=(folder,), publish=publish)
+        return runs.run(guarded, request, runs.Runtime(None, Root.at(snapshots), open_loader=runs.layers_only, open_destination=open_destination))
 
 
 def _local_destinations(job: Job, folder: Path) -> Opener:
-    kinds = {output.destination: output for output in job.outputs.declared().values()}
+    kinds = {output.destination: output.kind for output in job.outputs.declared().values()}
 
     def opened(name: str) -> AbstractContextManager[object]:
-        match kinds.get(name):
-            case TableOutput():
-                return nullcontext(ParquetDestination(Root.at(folder / "tables" / name)))
-            case FileSink():
-                return nullcontext(Root.at(folder / "files" / name))
-            case _:
-                return nullcontext(NoopDestination(name))  # an HttpSink is never called in a test
+        return nullcontext(ParquetDestination(Root.at(folder / "tables" / name)) if kinds.get(name) == "table" else Root.at(folder / "files" / name))
 
     return opened
 
 
-def _xlsx_table(path: Path) -> pa.Table:
-    """Compare workbooks by sheet names and cell values, ignoring ZIP entry timestamps."""
-    from openpyxl import load_workbook  # noqa: PLC0415 -- optional [excel] extra
-
-    workbook = load_workbook(path, read_only=True, data_only=True)
-    try:
-        rows: list[tuple[str, int, str]] = [
-            (sheet_name, row_index, json.dumps(list(row), default=str)) for sheet_name in workbook.sheetnames for row_index, row in enumerate(workbook[sheet_name].iter_rows(values_only=True))
-        ]
-    finally:
-        workbook.close()
-    return pa.table({"sheet": pa.array([r[0] for r in rows], pa.string()), "row": pa.array([r[1] for r in rows], pa.int64()), "cells": pa.array([r[2] for r in rows], pa.string())})
-
-
 def _state(folder: Path) -> dict[str, pa.Table]:
-    """Every table and file under `folder`, rows sorted, without the ledgers, which record each publish."""
+    """Every table and file under `folder`, rows sorted."""
     found: dict[str, pa.Table] = {}
     for path in sorted(folder.rglob("*")):
-        if not path.is_file() or "_job_framework" in path.parts or path.stem == LEDGER or path.name.startswith("."):
+        if not path.is_file() or path.name.startswith("."):
             continue
-        key = path.relative_to(folder).as_posix()
         if path.suffix.lower() == ".parquet":
             table = Root.at(path).read_arrow_table()
             table = table.cast(pa.schema([field.with_type(field.type.value_type) if pa.types.is_dictionary(field.type) else field for field in table.schema]))  # sort_by takes no dictionary
-            found[key] = table.sort_by([(name, "ascending") for name in table.column_names]) if table.num_rows else table
-        elif path.suffix.lower() == ".xlsx":
-            found[key] = _xlsx_table(path)
+            found[path.relative_to(folder).as_posix()] = table.sort_by([(name, "ascending") for name in table.column_names]) if table.num_rows else table
         else:
-            found[key] = pa.table({"bytes": [path.read_bytes()]})
+            found[path.relative_to(folder).as_posix()] = pa.table({"bytes": [path.read_bytes()]})
     return found

@@ -1,18 +1,15 @@
 [project]
 name = "job-framework"
-version = "0.4.1"
-description = "The run loop batch jobs share: typed inputs and outputs, a pure transform, checks before any write, transactional publishing with a ledger, and snapshots that replay"
+version = "0.5.0"
+description = "The run loop batch jobs share: typed inputs and outputs, a pure transform, checks before any write, transactional publishing, and snapshots that replay"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "fi-core[all]>=0.3.1",
-    "numpy>=2.5.4",
-    "openpyxl>=3.1.5",
+    "fi-core[all]>=0.4.0",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
-    "httpx>=0.29.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.2",
 ]
@@ -28,7 +25,7 @@ build-backend = "uv_build"
 module-name = "job_framework"
 
 [tool.uv.sources]
-# PORT: replace this path source with the internal package index (or the GitHub tag fi-core v0.3.1) once it is
+# PORT: replace this path source with the internal package index (or the GitHub tag fi-core v0.4.0) once it is
 # published there.
 fi-core = { path = "../fi-core", editable = true }
 
@@ -72,9 +69,7 @@ ignore = [
 "**/tests/**" = ["S101", "PLR2004", "INP001", "DTZ001", "ARG001", "ARG005"]
 "**/test_*.py" = ["S101", "PLR2004"]
 "**/conftest.py" = ["S101", "PLR2004"]
-# A job repo's files, which the generator copies; they are not part of this package. Their imports are sorted as a
-# job repo sorts them, where job_framework is third-party and `jobs` first-party.
-"src/job_framework/templates/**" = ["INP001", "I001"]
+# The example is sorted as a job repo sorts its imports, where job_framework is third-party.
 "src/job_framework/example/**" = ["I001"]
 
 [tool.ruff.lint.isort]
@@ -102,8 +97,8 @@ strict-equality-semantics = true  # Do not narrow from ==, in, or match value pa
 error-on-warning = true
 
 [tool.pytest.ini_options]
-addopts = "-ra --strict-markers --strict-config --import-mode=importlib --ignore=src/job_framework/templates/repo"  # a job repo's files, not this one's
-testpaths = ["tests", "src/job_framework/example", "src/job_framework/templates/lean"]
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
+testpaths = ["tests", "src/job_framework/example"]
 pythonpath = ["tests"]  # test modules share `builders`
 xfail_strict = true  # An xfail that starts passing is a failure, not a silent pass.
 filterwarnings = [
@@ -131,15 +126,11 @@ exclude_type_checking_imports = true
 name = "Job code and the checks it runs through do no I/O: the run loop loads, saves and publishes"
 type = "forbidden"
 source_modules = [
-    "job_framework.params", "job_framework.interval", "job_framework.inputs", "job_framework.outputs",
-    "job_framework.changes", "job_framework.ledger", "job_framework.contract", "job_framework.ddl",
-    "job_framework.version", "job_framework.example.job", "job_framework.templates.lean.job",
+    "job_framework.params", "job_framework.inputs", "job_framework.outputs", "job_framework.changes", "job_framework.contract",
+    "job_framework.version", "job_framework.example.job",
 ]
 forbidden_modules = [
-    "job_framework.alerts", "job_framework.api", "job_framework.cli", "job_framework.docs", "job_framework.doctor",
-    "job_framework.manifest", "job_framework.new", "job_framework.publish", "job_framework.runs",
-    "job_framework.runtime", "job_framework.sinks", "job_framework.snapshots", "job_framework.testing",
-    "fi_core.data.loader", "fi_core.data.layers", "fi_core.storage", "fi_core.files", "fi_core.http", "fi_core.drivers",
-    "fi_core.environments", "fi_core.logs", "fi_core.manifest", "fi_core.status", "fi_core.testing", "fi_core.io", "fi_core.auth", "fi_core.cli",
-    "mssql_python", "oracledb", "httpx", "openpyxl", "azure", "msal", "truststore", "dotenv",
+    "job_framework.api", "job_framework.cli", "job_framework.publish", "job_framework.runs", "job_framework.runtime", "job_framework.snapshots",
+    "job_framework.testing", "fi_core.data.loader", "fi_core.data.layers", "fi_core.storage", "fi_core.files", "fi_core.drivers",
+    "fi_core.environments", "fi_core.logs", "fi_core.testing", "mssql_python", "oracledb", "openpyxl", "azure", "dotenv",
 ]

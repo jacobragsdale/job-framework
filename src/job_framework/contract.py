@@ -2,7 +2,7 @@
 
 | Name | Required | What |
 |---|---|---|
-| `Meta` | yes | `jf.Meta(owner=..., runbook=...)`: who owns it, how urgent it is, when it runs |
+| `Meta` | yes | `jf.Meta(owner=..., description=...)`: who owns it, and what it does |
 | `Inputs` | yes | a subclass of `jf.Inputs` |
 | `Outputs` | yes | a subclass of `jf.Outputs` |
 | `transform` | yes | `transform(inputs) -> Outputs`, or `transform(inputs, params)` with `Params` |
@@ -10,7 +10,7 @@
 | `check` | no | `check(inputs, outputs) -> list[str]`, or `check(inputs, outputs, params)`: its own reasons not to write |
 
 A repo lists each job as an entry point in the `job_framework.jobs` group, whose name is the job's name in snapshots,
-logs and the ledger; a module that is not listed is named by its module path."""
+and logs; a module that is not listed is named by its module path."""
 
 import importlib
 import inspect
@@ -23,7 +23,7 @@ from types import ModuleType
 from fi_core.errors import ContractError
 from fi_core.meta import Meta
 
-from job_framework.inputs import Inputs
+from job_framework.inputs import AS_OF_DATE, Inputs, bound_params_of
 from job_framework.outputs import Outputs
 from job_framework.params import Params
 
@@ -46,6 +46,10 @@ class Job:
     check: Callable[..., object] | None
     directory: Path
     """The folder of the job's module, which its params, SQL and fixture paths are relative to."""
+
+    def query_bound_params(self) -> tuple[str, ...]:
+        """The params any input's query binds by name (`bind_params=`), sorted: a replay may not change them."""
+        return tuple(sorted({name for dataset in self.inputs.declared().values() for name in bound_params_of(dataset)}))
 
     def default_params(self) -> Params | None:
         """`params/default.json` where the job has one, else the class's defaults; None for a job without params."""
@@ -115,7 +119,7 @@ def read(module: ModuleType) -> Job:
 
     meta = getattr(module, "Meta", None)
     if not isinstance(meta, Meta):
-        msg = f"{where} exports no Meta = jf.Meta(owner=jf.Owner(...), runbook=...): every job says who owns it and what breaks when it fails"
+        msg = f"{where} exports no Meta = jf.Meta(owner=..., description=...): every job says who owns it"
         raise JobError(msg)
     inputs, outputs, params = exported("Inputs", Inputs), exported("Outputs", Outputs), exported("Params", Params)
     if inputs is None or outputs is None:
@@ -136,7 +140,30 @@ def read(module: ModuleType) -> Job:
     if params is None and (_takes(transform, 2) or (check is not None and _takes(check, 3))):
         msg = f"{where}'s transform or check takes params, and it exports no Params: declare class Params(jf.Params), or drop the argument"
         raise JobError(msg)
+    _check_bound_params(where, inputs, params)
     if module.__file__ is None:
         msg = f"{where} is not a file"
         raise JobError(msg)
     return Job(name=names.get(where, where), module=where, meta=meta, params=params, inputs=inputs, outputs=outputs, transform=transform, check=check, directory=Path(module.__file__).resolve().parent)
+
+
+def _check_bound_params(where: str, inputs: type[Inputs], params: type[Params] | None) -> None:
+    """Every param an input binds is a field of the job's `Params`, and neither `as_of_date` nor a need of any input."""
+    declared = inputs.declared()
+    bound = {name: bound_params_of(dataset) for name, dataset in declared.items() if bound_params_of(dataset)}
+    if not bound:
+        return
+    if params is None:
+        msg = f"{where}: inputs {sorted(bound)} bind params, and it exports no Params: declare class Params(jf.Params) with those fields"
+        raise JobError(msg)
+    needs = {need for dataset in declared.values() for need in dataset.needs}
+    for name, names in bound.items():
+        if AS_OF_DATE in names:
+            msg = f"{where}: input {name!r} binds a param named {AS_OF_DATE}, which is the run's own bind: name the param otherwise"
+            raise JobError(msg)
+        if unknown := [param for param in names if param not in params.model_fields]:
+            msg = f"{where}: input {name!r} binds params {unknown}, which {params.__name__} does not declare"
+            raise JobError(msg)
+        if needed := [param for param in names if param in needs]:
+            msg = f"{where}: input {name!r} binds params {needed}, which an input also needs: name them otherwise"
+            raise JobError(msg)

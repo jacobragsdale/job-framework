@@ -5,7 +5,7 @@ and leaves every other day's alone.
 This file is the job: who owns it, what it reads, what it writes and how, and the transform between them. The
 transform and the check are pure: they see pandas frames, never a database, so a run replays from its snapshot."""
 
-from datetime import date, datetime, time
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated
 
@@ -13,14 +13,7 @@ import job_framework as jf
 import pandas as pd
 
 Meta = jf.Meta(
-    owner=jf.Owner(team="Fixed Income Quant", primary="fi-oncall", slack="#contoso-fi-alerts"),
-    sla=jf.Sla(deadline=time(7, 30), timezone="America/New_York"),
-    runbook=jf.Runbook(
-        impact="Morning portfolio reports lack the day's positions.",
-        upstream="The overnight trades and accounts extracts in the source database.",
-        steps=("Read the run's reasons with `job show latest`.", "Reproduce it without writing with `job replay latest`."),
-    ),
-    schedule="0 6 * * 1-5",
+    owner=jf.Owner(team="Fixed Income Quant", primary="fi-oncall", slack="#contoso-fi-alerts"), description="Each account's daily positions and latest activity, for the morning portfolio reports."
 )
 
 

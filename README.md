@@ -5,16 +5,21 @@ pandas function; the framework loads, checks, snapshots and publishes the same w
 
 - **Checks before any write.** Destination tables are checked against their rows before anything loads, outputs are
   conformed and checked after the transform, and nothing is written unless every check passed.
-- **One transaction per destination**, with a ledger row written in it, so `job resume` finishes a failed publish
-  without writing anything twice, and a rerun of a day replaces it.
-- **Snapshots that replay.** Every run saves its inputs as loaded; `job replay` runs today's code on them and diffs the
-  writes, and `job regress` does it for a job's recent runs.
+- **Steps in the order declared, consecutive tables of a destination in one transaction**, so a rerun of a day
+  replaces it. Four write modes: `ReplaceWhere` (a day, or the values a frame holds), `Upsert`, `Replace` and
+  `Append`. Tables, and Parquet or CSV files through `FileSink`.
+- **Snapshots that replay.** A run saves its record, and its inputs as loaded and its writes with
+  `snapshot_mode="full"` (by default only when it fails); `job replay` runs today's code on them and diffs the writes,
+  and `job regress` does it for a job's recent published runs. `jf.load` and `jf.open_run` bring a job's inputs and
+  runs into a notebook.
 - **A laptop is enough.** `job run JOB --fixture --publish` runs on the job's fixture and writes Parquet tables in dev,
   with no database and no Docker.
 
-It is built on `fi-core` (rows, datasets, the loader, drivers, files, HTTP, storage, logs, environments, exit codes,
-termination status, the manifest), and adds the batch shape: intervals, write modes and their change plan, the
-ledger, file and HTTP sinks, snapshots, and the `job` command.
+A run is for one day, `--as-of DATE`; a job that reads a range takes it as params (`start_date`, `end_date`) bound
+into its queries with `bind_params`.
+
+It is built on `fi-core` (rows, datasets, the loader, drivers, files, storage, logs, environments, diffs, exit
+codes), and adds the batch shape: write modes and their checks, snapshots, and the `job` command.
 
 ## A job
 
@@ -25,7 +30,7 @@ from typing import Annotated
 
 import job_framework as jf
 
-Meta = jf.Meta(owner=jf.Owner(team="Contoso Data", primary="data-oncall", email="data@contoso.com"), runbook="Reports that read daily_prices go stale.", schedule="0 6 * * 1-5")
+Meta = jf.Meta(owner=jf.Owner(team="Contoso Data", primary="data-oncall", email="data@contoso.com"), description="Each security's daily close.")
 
 
 class Price(jf.Row):
@@ -46,31 +51,22 @@ def transform(inputs: Inputs) -> Outputs:
     return Outputs(daily_prices=inputs.prices.drop_duplicates(["security_id", "price_date"], keep="last"))
 ```
 
-## Start
+## Commands
 
 ```sh
-uv run --with job-framework job new repo contoso-prices prices
-cd contoso-prices
 uv run job run prices --fixture              # load from the fixture, transform, check; writes nothing
 uv run job run prices --fixture --publish    # and write dev's Parquet tables
-uv run pytest                                # the job's contract tests
+uv run job run prices --as-of 2026-11-05 --publish
+uv run job list                              # recent runs
+uv run job show latest                       # a run's record
+uv run job diff prev latest                  # two runs' writes
+uv run job replay latest                     # today's code on a run's saved inputs
+uv run job regress prices --last 10          # replay a job's recent published runs
 ```
 
-## Docs
-
-They ship with the package, so `uv run job docs PAGE` prints the ones for the installed version.
-
-| Page | For |
-|---|---|
-| `tutorial` | A first job, from `job new repo` to a dev publish |
-| `how-to` | Recipes: APIs called with a table's ids, files, HTTP outputs, write modes, reruns, deploys |
-| `reference` | Every name job code uses |
-| `operations` | Commands, settings, the environments file, snapshots, the ledger, exit codes |
-| `how-a-run-works` | The six steps of a run, and why it is shaped this way |
-| `agent-guide` | What an agent working in a job repo needs |
-
-[docs/design.md](docs/design.md) records the first design and [docs/platform-and-airflow3-design.md](docs/platform-and-airflow3-design.md)
-how jobs are scheduled and deployed.
+`src/job_framework/example/` is a complete job with its fixture and tests. [docs/design.md](docs/design.md) records
+the first design and [docs/platform-and-airflow3-design.md](docs/platform-and-airflow3-design.md) how jobs are
+scheduled and deployed.
 
 ## Developing
 
