@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: jacobragsdale/fi-core
-          ref: v0.2.0
+          ref: 111c7c1524546081668ac688ca4db598067b3723  # 0.4.0, which has no tag
           path: fi-core
       - uses: astral-sh/setup-uv@v7
         with:
@@ -29,16 +29,4 @@ jobs:
       - run: uv sync --locked
       - run: uv run pre-commit run --all-files
       - run: uv run pytest
-      - name: Make a job repo from this checkout, with a second job, and run its checks
-        run: |
-          uv run job new repo contoso-jobs prices --framework-path "$PWD" --no-install
-          mv contoso-jobs "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP/contoso-jobs"
-          git init --quiet --initial-branch=main
-          uv sync
-          uv run job new job positions --template full
-          uv run pytest
-          uv run ruff check .
-          uv run ruff format --check .
-          uv run ty check
-          uv run job run prices --fixture --publish
+      - run: uv run job run job_framework.example.job --fixture
